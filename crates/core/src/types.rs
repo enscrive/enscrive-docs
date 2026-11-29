@@ -116,10 +116,26 @@ pub struct IngestDocument {
     pub fingerprint: String,
 }
 
+/// How `POST /v1/ingest` reconciles a document id that already has stored
+/// chunks. The server requires it: a request with no `mode` is refused
+/// `400 mode_required` (there is no default; an absent mode used to mean
+/// append, which kept the rows of text the caller meant to replace).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum IngestMode {
+    /// Add to what is stored under the document id.
+    Append,
+    /// Make the stored document equal this request: unchanged positions are
+    /// skipped (not embedded again, not charged again), changed positions are
+    /// replaced, positions past the new end are removed.
+    Replace,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct IngestRequest {
     pub corpus_id: String,
     pub documents: Vec<IngestDocument>,
+    pub mode: IngestMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub voice_id: Option<String>,
     pub dry_run: bool,

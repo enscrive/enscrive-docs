@@ -2,7 +2,7 @@ use crate::global::GlobalArgs;
 use clap::Args;
 use enscrive_docs_core::redact::redact_excerpt;
 use enscrive_docs_core::{
-    Config, CorpusConfig, EnscriveClient, IngestDocument, IngestRequest, VoiceConfig,
+    Config, CorpusConfig, EnscriveClient, IngestDocument, IngestMode, IngestRequest, VoiceConfig,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -146,9 +146,14 @@ pub async fn run(global: GlobalArgs, args: IngestArgs) -> Result<(), String> {
         // accepts-and-ignores them and always answers 202 + JobLaunchResponse,
         // so the client no longer asks for either — `client.ingest()` posts,
         // then polls `GET /v1/jobs/{job_id}` to terminal itself.
+        // Each file is one document under a stable id (its path from the
+        // root), sent whole: the stored document must equal the file, so the
+        // mode is `replace`. An edited page replaces its changed chunks and
+        // drops the ones past its new end; an unchanged page is skipped.
         let req = IngestRequest {
             corpus_id,
             documents: docs,
+            mode: IngestMode::Replace,
             voice_id: Some(voice_id),
             dry_run: false,
             sync: None,

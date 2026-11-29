@@ -93,6 +93,7 @@ enscrive-docs ingest --force                  # ⚠️ declared but NOT IMPLEMEN
 4. POSTs `IngestRequest` to `/v1/ingest` with:
    - `corpus_id`, `voice_id` (resolved by name)
    - `documents[]` — content + fingerprint
+   - `mode: "replace"` — the stored document is made equal to the file (required by the server)
    - `sync: true` — waits for chunking + embedding
 5. Prints per-corpus success/failure counts.
 

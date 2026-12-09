@@ -50,9 +50,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
-    let matches = Cli::command()
-        .version(version::VERSION)
-        .get_matches();
+    let matches = Cli::command().version(version::VERSION).get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
         Command::Init(args) => commands::init::run(cli.global, args).await,
@@ -68,5 +66,37 @@ async fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::global::SphereArg;
+
+    #[test]
+    fn cli_parses_sphere_flag_values_and_defaults_to_none() {
+        let default_serve = Cli::try_parse_from(["enscrive-docs", "serve"]).unwrap();
+        match default_serve.command {
+            Command::Serve(args) => assert_eq!(args.sphere, None),
+            _ => panic!("expected serve command"),
+        }
+
+        let internal_serve =
+            Cli::try_parse_from(["enscrive-docs", "serve", "--sphere", "internal-dev"]).unwrap();
+        match internal_serve.command {
+            Command::Serve(args) => assert_eq!(args.sphere, Some(SphereArg::InternalDev)),
+            _ => panic!("expected serve command"),
+        }
+
+        let enclave_ingest =
+            Cli::try_parse_from(["enscrive-docs", "ingest", "--sphere", "operator-enclave"])
+                .unwrap();
+        match enclave_ingest.command {
+            Command::Ingest(args) => assert_eq!(args.sphere, Some(SphereArg::OperatorEnclave)),
+            _ => panic!("expected ingest command"),
+        }
+
+        assert!(Cli::try_parse_from(["enscrive-docs", "serve", "--sphere", "unknown"]).is_err());
     }
 }

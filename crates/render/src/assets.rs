@@ -20,8 +20,8 @@ mod tests {
 
     #[test]
     fn ships_neutral_theme_css() {
-        let css = embedded_asset("themes/neutral/style.css")
-            .expect("neutral theme CSS must be embedded");
+        let css =
+            embedded_asset("themes/neutral/style.css").expect("neutral theme CSS must be embedded");
         assert!(!css.is_empty());
     }
 

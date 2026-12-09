@@ -7,14 +7,18 @@
 pub mod assets;
 pub mod markdown;
 pub mod page;
+pub mod sphere;
 pub mod templates;
 pub mod theme;
 
-pub use assets::{embedded_asset, EmbeddedAssets};
-pub use markdown::{render_markdown, HeadingAnchor, RenderedMarkdown};
+pub use assets::{EmbeddedAssets, embedded_asset};
+pub use markdown::{
+    Frontmatter, HeadingAnchor, RenderedMarkdown, parse_frontmatter, render_markdown,
+};
 pub use page::{Page, PageMeta};
+pub use sphere::{Sphere, SphereFilter};
 pub use templates::{
-    build_nav, render_anchor_list, render_index, render_page, IndexContext, NavItem, PageContext,
-    ReturnLink,
+    IndexContext, NavItem, PageContext, ReturnLink, build_nav, render_anchor_list, render_index,
+    render_page,
 };
 pub use theme::{Theme, ThemeVariant};

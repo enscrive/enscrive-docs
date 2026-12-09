@@ -1,5 +1,9 @@
 {% extends "_base.html" %}
 
+{% block head_meta %}
+  <meta name="enscrive:sphere" content="{{ ctx.portal_sphere_slug() }}">
+{% endblock %}
+
 {% block content %}
 <section class="ed-hero">
   <h1>{{ ctx.site_title }}</h1>
@@ -13,7 +17,14 @@
   <h2>All pages</h2>
   <ul>
     {% for item in ctx.nav %}
-    <li><a href="{{ item.url }}">{{ item.title }}</a></li>
+    <li>
+      <a href="{{ item.url }}" data-sphere="{{ item.sphere_slug() }}">
+        <span>{{ item.title }}</span>
+        {% if ctx.show_sphere_metadata %}
+        <span class="ed-sphere-badge ed-sphere-{{ item.sphere_slug() }}">{{ item.sphere_label() }}</span>
+        {% endif %}
+      </a>
+    </li>
     {% endfor %}
   </ul>
 </section>

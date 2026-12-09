@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block page_title %}{{ ctx.site_title }}{% endblock %}</title>
   <meta name="description" content="{% block page_description %}{{ ctx.site_description }}{% endblock %}">
+  {% block head_meta %}{% endblock %}
   <link rel="stylesheet" href="{{ ctx.asset_base }}/{{ ctx.theme_css_path }}">
   {% if !ctx.theme_variables.is_empty() %}
   <style>{{ ctx.theme_variables }}</style>
@@ -29,7 +30,12 @@
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="ed-header">
     <div class="ed-header-inner">
-      <a class="ed-brand" href="{{ ctx.base_path }}/">{{ ctx.site_title }}</a>
+      <div class="ed-brand-group">
+        <a class="ed-brand" href="{{ ctx.base_path }}/">{{ ctx.site_title }}</a>
+        {% if ctx.show_sphere_metadata %}
+        <span class="ed-sphere-badge ed-sphere-{{ ctx.portal_sphere_slug() }}" data-portal-sphere="{{ ctx.portal_sphere_slug() }}">{{ ctx.portal_sphere_label() }}</span>
+        {% endif %}
+      </div>
       <div class="ed-header-actions">
         <button class="ed-search-trigger" data-search-trigger aria-label="Search documentation">
           <span>Search</span>
@@ -49,7 +55,7 @@
       <ul>
         {% for item in ctx.nav %}
         <li{% if item.current %} class="current"{% endif %}>
-          <a href="{{ item.url }}">{{ item.title }}</a>
+          <a href="{{ item.url }}" data-sphere="{{ item.sphere_slug() }}">{{ item.title }}</a>
         </li>
         {% endfor %}
       </ul>

@@ -2,10 +2,28 @@
 
 {% block page_title %}{{ ctx.page_title }} · {{ ctx.site_title }}{% endblock %}
 {% block page_description %}{{ ctx.page_description }}{% endblock %}
+{% block head_meta %}
+  <meta name="enscrive:sphere" content="{{ ctx.sphere_slug() }}">
+  {% if !ctx.page_required_capabilities.is_empty() %}
+  <meta name="enscrive:required-capabilities" content="{{ ctx.escaped_capabilities_csv() }}">
+  {% endif %}
+{% endblock %}
 
 {% block content %}
-<article class="ed-prose">
+<article class="ed-prose" data-sphere="{{ ctx.sphere_slug() }}"{% if !ctx.page_required_capabilities.is_empty() %} data-required-capabilities="{{ ctx.escaped_capabilities_csv() }}"{% endif %}>
   <h1>{{ ctx.page_title }}</h1>
+  {% if ctx.should_render_trust_bar() %}
+  <div class="ed-trust-bar" role="region" aria-label="Document trust metadata">
+    <span class="ed-sphere-badge ed-sphere-{{ ctx.sphere_slug() }}" data-sphere="{{ ctx.sphere_slug() }}">{{ ctx.sphere_label() }}</span>
+    {% if !ctx.page_required_capabilities.is_empty() %}
+    <ul class="ed-capabilities" aria-label="Required capabilities">
+      {% for cap in ctx.escaped_capabilities() %}
+      <li class="ed-capability-badge" data-capability="{{ cap }}">{{ cap }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+  {% endif %}
   {% if !ctx.page_anchors_html.is_empty() %}
   <aside class="ed-toc" aria-label="On this page">
     <p class="ed-toc-title">On this page</p>

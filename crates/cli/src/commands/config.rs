@@ -16,8 +16,7 @@ pub async fn run(global: GlobalArgs, args: ConfigArgs) -> Result<(), String> {
         println!("ok: {}", path.display());
         return Ok(());
     }
-    let pretty = toml::to_string_pretty(&cfg)
-        .map_err(|e| format!("serialize: {e}"))?;
+    let pretty = toml::to_string_pretty(&cfg).map_err(|e| format!("serialize: {e}"))?;
     println!("# resolved from {}\n{pretty}", path.display());
     Ok(())
 }

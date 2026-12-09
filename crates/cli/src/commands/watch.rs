@@ -1,5 +1,5 @@
 use crate::commands::serve::{ServeArgs, rebuild_pages, serve_with_state, setup_state};
-use crate::global::GlobalArgs;
+use crate::global::{GlobalArgs, SphereArg};
 use clap::Args;
 use notify::{
     Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -27,12 +27,18 @@ pub struct WatchArgs {
     /// Debounce window for file change events (milliseconds).
     #[arg(long, default_value_t = 250)]
     pub debounce_ms: u64,
+
+    /// Target visibility sphere (`public` | `internal-dev` | `operator-enclave`).
+    /// Fail-closed default: `public` (or `[serve] allowed_spheres` in config).
+    #[arg(long, value_enum, env = "ENSCRIVE_DOCS_SPHERE")]
+    pub sphere: Option<SphereArg>,
 }
 
 pub async fn run(global: GlobalArgs, args: WatchArgs) -> Result<(), String> {
     let state = setup_state(
         &global,
         args.base_path.as_deref(),
+        args.sphere,
         /* watch_mode */ true,
     )
     .await?;
@@ -122,6 +128,7 @@ pub async fn run(global: GlobalArgs, args: WatchArgs) -> Result<(), String> {
         port: args.port,
         bind: args.bind.clone(),
         base_path: args.base_path.clone(),
+        sphere: args.sphere,
     };
     println!("watch mode: edits to .md files trigger live reload");
     serve_with_state(state, &serve_args).await

@@ -3,6 +3,7 @@
 //! frontmatter, then served from an in-memory cache.
 
 use crate::markdown::{Frontmatter, HeadingAnchor};
+use crate::sphere::Sphere;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -14,6 +15,8 @@ pub struct PageMeta {
     pub source_path: String,
     pub url_prefix: Option<String>,
     pub anchors: Vec<HeadingAnchor>,
+    pub sphere: Sphere,
+    pub required_capabilities: Vec<String>,
 }
 
 /// One renderable doc page. `html` and `markdown` are kept side-by-side so
@@ -55,6 +58,8 @@ impl PageMeta {
             .unwrap_or_else(|| derive_title_from_slug(&slug));
         let description = frontmatter.description.clone();
         let order = frontmatter.order.unwrap_or(0);
+        let sphere = frontmatter.sphere;
+        let required_capabilities = frontmatter.required_capabilities.clone();
         Self {
             slug,
             title,
@@ -63,6 +68,8 @@ impl PageMeta {
             source_path,
             url_prefix,
             anchors,
+            sphere,
+            required_capabilities,
         }
     }
 
@@ -112,6 +119,8 @@ mod tests {
             source_path: "guides/guide.md".into(),
             url_prefix: Some("/guides".into()),
             anchors: vec![],
+            sphere: Sphere::Public,
+            required_capabilities: vec![],
         };
         assert_eq!(meta.url("/docs"), "/docs/guides/guide");
         meta.url_prefix = None;
@@ -129,5 +138,29 @@ mod tests {
             vec![],
         );
         assert_eq!(meta.title, "Getting Started");
+        assert_eq!(meta.sphere, Sphere::Public);
+        assert!(meta.required_capabilities.is_empty());
+    }
+
+    #[test]
+    fn preserves_sphere_and_required_capabilities() {
+        let frontmatter = Frontmatter {
+            title: Some("Enclave SOP".into()),
+            sphere: Sphere::OperatorEnclave,
+            required_capabilities: vec!["docs:read".into(), "ops:enclave".into()],
+            ..Default::default()
+        };
+        let meta = PageMeta::from_frontmatter(
+            "enclave-sop".into(),
+            "enclave-sop.md".into(),
+            None,
+            &frontmatter,
+            vec![],
+        );
+        assert_eq!(meta.sphere, Sphere::OperatorEnclave);
+        assert_eq!(
+            meta.required_capabilities,
+            vec!["docs:read".to_string(), "ops:enclave".to_string()]
+        );
     }
 }

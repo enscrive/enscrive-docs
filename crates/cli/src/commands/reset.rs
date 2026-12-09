@@ -4,7 +4,7 @@
 //! as a full corpus delete followed by a recreate (via the same bootstrap
 //! path). This is destructive; `--yes` is required.
 
-use crate::global::GlobalArgs;
+use crate::global::{GlobalArgs, SphereArg};
 use clap::Args;
 use enscrive_docs_core::redact::redact_excerpt;
 use enscrive_docs_core::{Config, EnscriveClient};
@@ -19,6 +19,11 @@ pub struct ResetArgs {
     /// Skip the re-ingest step after the corpus is recreated
     #[arg(long)]
     pub skip_ingest: bool,
+
+    /// Target visibility sphere (`public` | `internal-dev` | `operator-enclave`)
+    /// forwarded to bootstrap/re-ingest. Fail-closed default: `public`.
+    #[arg(long, value_enum, env = "ENSCRIVE_DOCS_SPHERE")]
+    pub sphere: Option<SphereArg>,
 
     /// Confirm destructive action. Required.
     #[arg(long)]
@@ -109,6 +114,7 @@ pub async fn run(global: GlobalArgs, args: ResetArgs) -> Result<(), String> {
         global,
         crate::commands::bootstrap::BootstrapArgs {
             skip_ingest: args.skip_ingest,
+            sphere: args.sphere,
         },
     )
     .await?;

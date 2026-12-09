@@ -806,7 +806,10 @@ mod redirect_tests {
     async fn http_error_body_redacts_live_key_escaped_in_json() {
         let live_api_key = "test-secret-key-42";
         let body = r#"{"error":"invalid key","detail":"test-secret-key-\u0034\u0032"}"#;
-        assert!(!body.contains(live_api_key), "fixture must use JSON escapes");
+        assert!(
+            !body.contains(live_api_key),
+            "fixture must use JSON escapes"
+        );
         let calls = Arc::new(AtomicUsize::new(0));
         let addr = spawn_mock(
             format!(
@@ -820,8 +823,14 @@ mod redirect_tests {
         let client = EnscriveClient::new(format!("http://{addr}"), live_api_key);
         let error = client.list_corpora().await.unwrap_err().to_string();
 
-        assert!(!error.contains(live_api_key), "live API key leaked: {error}");
-        assert!(error.contains("[redacted]"), "missing redaction marker: {error}");
+        assert!(
+            !error.contains(live_api_key),
+            "live API key leaked: {error}"
+        );
+        assert!(
+            error.contains("[redacted]"),
+            "missing redaction marker: {error}"
+        );
     }
 
     /// ENS-6483 R1 L2(a): `ping()` has its own 3xx check, separate from

@@ -29,3 +29,7 @@
      * Phase B may add a paired light brand palette. */
   }
 }
+
+.ed-sphere-public { color: #34d399; }
+.ed-sphere-internal-dev { color: #fbbf24; }
+.ed-sphere-operator-enclave { color: #f87171; }

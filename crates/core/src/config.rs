@@ -191,6 +191,11 @@ pub struct ServeConfig {
     /// Port to bind. CLI --port and $PORT env override this.
     #[serde(default)]
     pub port: Option<u16>,
+    /// Explicit allowlist of visibility spheres (`public`, `internal-dev`,
+    /// `operator-enclave`). When omitted, builds and serves default strictly
+    /// to `["public"]` (fail-closed). Overridden by CLI `--sphere`.
+    #[serde(default)]
+    pub allowed_spheres: Option<Vec<String>>,
 }
 
 impl Config {
@@ -364,5 +369,33 @@ mod tests {
         // Avoid env pollution: this is a sanity check, not a strict precedence test.
         let endpoint = cfg.resolved_endpoint(Some("https://override"));
         assert_eq!(endpoint, "https://override");
+    }
+
+    #[test]
+    fn parses_serve_allowed_spheres() {
+        let raw = r#"
+            [site]
+            title = "Internal Portal"
+
+            [serve]
+            port = 4000
+            allowed_spheres = ["public", "internal-dev"]
+        "#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.serve.port, Some(4000));
+        assert_eq!(
+            cfg.serve.allowed_spheres,
+            Some(vec!["public".to_string(), "internal-dev".to_string()])
+        );
+    }
+
+    #[test]
+    fn serve_allowed_spheres_defaults_to_none() {
+        let raw = r#"
+            [site]
+            title = "Public Docs"
+        "#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.serve.allowed_spheres, None);
     }
 }

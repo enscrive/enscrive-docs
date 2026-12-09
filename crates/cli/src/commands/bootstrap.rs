@@ -4,7 +4,7 @@
 //! yet exist in the configured tenant, then runs a first ingest. Designed as
 //! the one-shot "get a `/docs` site live" command for first-time setup.
 
-use crate::global::GlobalArgs;
+use crate::global::{GlobalArgs, SphereArg};
 use clap::Args;
 use enscrive_docs_core::redact::redact_excerpt;
 use enscrive_docs_core::{
@@ -18,6 +18,11 @@ pub struct BootstrapArgs {
     /// Skip the first ingest after voices + corpora are provisioned
     #[arg(long)]
     pub skip_ingest: bool,
+
+    /// Target visibility sphere (`public` | `internal-dev` | `operator-enclave`)
+    /// forwarded to the initial ingest. Fail-closed default: `public`.
+    #[arg(long, value_enum, env = "ENSCRIVE_DOCS_SPHERE")]
+    pub sphere: Option<SphereArg>,
 }
 
 pub async fn run(global: GlobalArgs, args: BootstrapArgs) -> Result<(), String> {
@@ -161,6 +166,7 @@ pub async fn run(global: GlobalArgs, args: BootstrapArgs) -> Result<(), String> 
             corpus: None,
             dry_run: false,
             force: false,
+            sphere: args.sphere,
         },
     )
     .await?;

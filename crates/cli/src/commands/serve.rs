@@ -1,4 +1,4 @@
-use crate::global::GlobalArgs;
+use crate::global::{GlobalArgs, SphereArg, resolve_sphere_filter};
 use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
@@ -14,15 +14,15 @@ use axum::{
 use clap::Args;
 use enscrive_docs_core::{
     Config, CorpusDetail, EnscriveClient, SearchFilter, SearchQuery as ApiSearchQuery,
-    SearchWithVoiceBody, VoiceDetail,
+    SearchResultItem, SearchWithVoiceBody, VoiceDetail,
 };
 use enscrive_docs_render::{
-    IndexContext, Page, PageContext, PageMeta, ReturnLink, ThemeVariant, embedded_asset,
-    render_index, render_markdown, render_page, templates::build_nav,
+    IndexContext, Page, PageContext, PageMeta, ReturnLink, Sphere, SphereFilter, ThemeVariant,
+    embedded_asset, render_index, render_markdown, render_page, templates::build_nav,
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,11 @@ pub struct ServeArgs {
     /// URL prefix when serving behind a reverse-proxy subpath (e.g. "/docs")
     #[arg(long = "base-path")]
     pub base_path: Option<String>,
+
+    /// Target visibility sphere (`public` | `internal-dev` | `operator-enclave`).
+    /// Fail-closed default: `public` (or `[serve] allowed_spheres` in config).
+    #[arg(long, value_enum, env = "ENSCRIVE_DOCS_SPHERE")]
+    pub sphere: Option<SphereArg>,
 }
 
 #[derive(Clone)]
@@ -65,6 +70,8 @@ pub struct AppState {
     pub pages: Arc<ArcSwap<HashMap<String, Page>>>, // slug -> Page
     pub pages_meta: Arc<ArcSwap<Vec<PageMeta>>>,
     pub doc_id_to_slug: Arc<ArcSwap<HashMap<String, String>>>, // doc_id -> slug
+    pub excluded_doc_ids: Arc<ArcSwap<HashSet<String>>>,
+    pub sphere_filter: SphereFilter,
     pub enscrive: Arc<EnscriveServer>,
     /// Broadcast channel for live-reload events. Subscribers (browsers
     /// connected to /_events) receive each message verbatim. None when
@@ -95,6 +102,7 @@ pub async fn run(global: GlobalArgs, args: ServeArgs) -> Result<(), String> {
     let state = setup_state(
         &global,
         args.base_path.as_deref(),
+        args.sphere,
         /* watch_mode */ false,
     )
     .await?;
@@ -106,9 +114,12 @@ pub async fn run(global: GlobalArgs, args: ServeArgs) -> Result<(), String> {
 /// reload listener; it does not affect the routes themselves.
 /// `base_path_override` (when Some) wins over the config file's
 /// `[site] base_path`; pass None to defer to config.
+/// `sphere_override` (when Some) wins over `[serve] allowed_spheres`;
+/// when both are omitted, enforcement defaults fail-closed to `["public"]`.
 pub async fn setup_state(
     global: &GlobalArgs,
     base_path_override: Option<&str>,
+    sphere_override: Option<SphereArg>,
     watch_mode: bool,
 ) -> Result<AppState, String> {
     let config_path = global.resolved_config_path();
@@ -117,6 +128,7 @@ pub async fn setup_state(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let cfg = Config::load(&config_path).map_err(|e| e.to_string())?;
+    let sphere_filter = resolve_sphere_filter(sphere_override, &cfg)?;
 
     let api_key = cfg
         .resolved_api_key(global.api_key.as_deref())
@@ -199,9 +211,26 @@ pub async fn setup_state(
     let theme_variables = build_theme_variables(&cfg.theme.accent_color);
     let custom_css = load_custom_css(&config_dir, cfg.theme.custom_css.as_deref());
 
-    println!("rendering markdown into in-memory cache ...");
-    let (pages, pages_meta, doc_id_to_slug) = build_pages(&config_dir, &cfg)?;
-    println!("  {} page(s) ready", pages.len());
+    let allowed_sphere_names: Vec<&str> = sphere_filter
+        .allowed_spheres()
+        .into_iter()
+        .map(Sphere::as_str)
+        .collect();
+    println!(
+        "rendering markdown into in-memory cache (allowed spheres: {}) ...",
+        allowed_sphere_names.join(", ")
+    );
+    let (pages, pages_meta, doc_id_to_slug, excluded_doc_ids) =
+        build_pages(&config_dir, &cfg, &sphere_filter)?;
+    if excluded_doc_ids.is_empty() {
+        println!("  {} page(s) ready", pages.len());
+    } else {
+        println!(
+            "  {} page(s) ready ({} excluded by sphere filter)",
+            pages.len(),
+            excluded_doc_ids.len()
+        );
+    }
 
     let default_limit = cfg.search.results_per_page.unwrap_or(10);
     let return_link = cfg.return_to.as_ref().map(|r| ReturnLink {
@@ -225,6 +254,8 @@ pub async fn setup_state(
         pages: Arc::new(ArcSwap::from_pointee(pages)),
         pages_meta: Arc::new(ArcSwap::from_pointee(pages_meta)),
         doc_id_to_slug: Arc::new(ArcSwap::from_pointee(doc_id_to_slug)),
+        excluded_doc_ids: Arc::new(ArcSwap::from_pointee(excluded_doc_ids)),
+        sphere_filter,
         enscrive: Arc::new(EnscriveServer {
             client,
             corpus_ids,
@@ -319,6 +350,11 @@ async fn handle_healthz() -> &'static str {
 async fn handle_index(State(state): State<AppState>) -> Html<String> {
     let pages_meta = state.pages_meta.load();
     let nav = build_nav(&pages_meta, &state.base_path, None);
+    let portal_sphere = state
+        .sphere_filter
+        .highest_sphere()
+        .unwrap_or(Sphere::Public);
+    let show_sphere_metadata = state.sphere_filter.is_non_public_portal();
     let ctx = IndexContext {
         site_title: state.site_title.clone(),
         site_description: state.site_description.clone(),
@@ -327,6 +363,8 @@ async fn handle_index(State(state): State<AppState>) -> Html<String> {
         theme_css_path: state.theme_css_path.clone(),
         theme_variables: state.theme_variables.clone(),
         custom_css: state.custom_css.clone(),
+        portal_sphere,
+        show_sphere_metadata,
         nav,
         return_link: state.return_link.clone(),
         watch_mode: state.watch_mode,
@@ -366,6 +404,8 @@ async fn handle_page(
             "title": page.meta.title,
             "description": page.meta.description,
             "url": page.meta.url(&state.base_path),
+            "sphere": page.meta.sphere,
+            "required_capabilities": page.meta.required_capabilities,
             "anchors": page.meta.anchors,
             "content_html": page.html,
             "content_md": page.markdown,
@@ -376,6 +416,11 @@ async fn handle_page(
             let nav = build_nav(&pages_meta, &state.base_path, Some(&slug));
             let anchors_html =
                 enscrive_docs_render::templates::render_anchor_list(&page.meta.anchors);
+            let portal_sphere = state
+                .sphere_filter
+                .highest_sphere()
+                .unwrap_or(Sphere::Public);
+            let show_sphere_metadata = state.sphere_filter.is_non_public_portal();
             let ctx = PageContext {
                 site_title: state.site_title.clone(),
                 site_description: state.site_description.clone(),
@@ -392,6 +437,10 @@ async fn handle_page(
                     .unwrap_or_else(|| state.site_description.clone()),
                 page_html: page.html.clone(),
                 page_anchors_html: anchors_html,
+                page_sphere: page.meta.sphere,
+                page_required_capabilities: page.meta.required_capabilities.clone(),
+                portal_sphere,
+                show_sphere_metadata,
                 nav,
                 return_link: state.return_link.clone(),
                 watch_mode: state.watch_mode,
@@ -511,39 +560,15 @@ async fn handle_search(State(state): State<AppState>, Query(p): Query<SearchPara
         Ok(results) => {
             let pages = state.pages.load();
             let doc_id_to_slug = state.doc_id_to_slug.load();
-            let items = results
-                .results
-                .into_iter()
-                .map(|r| {
-                    let slug = doc_id_to_slug
-                        .get(&r.document_id)
-                        .or_else(|| doc_id_to_slug.get(&r.id))
-                        .cloned()
-                        .unwrap_or_else(|| r.document_id.clone());
-                    let page = pages.get(&slug);
-                    // Build URL with a Text Fragment (#:~:text=...) so
-                    // chromium-based browsers and Safari scroll to and
-                    // visually highlight the matching passage. Firefox
-                    // ignores the fragment and just lands on the page.
-                    let url = page.map(|p| {
-                        let base = p.meta.url(&state.base_path);
-                        match build_text_fragment(&r.content) {
-                            Some(frag) => format!("{base}#:~:text={frag}"),
-                            None => base,
-                        }
-                    });
-                    let title = page.map(|p| p.meta.title.clone());
-                    let snippet = r.content.chars().take(280).collect::<String>();
-                    SearchResponseItem {
-                        document_id: r.document_id,
-                        score: r.score,
-                        snippet,
-                        url,
-                        title,
-                        corpus_id: r.corpus_id,
-                    }
-                })
-                .collect();
+            let excluded_doc_ids = state.excluded_doc_ids.load();
+            let items = filter_search_results(
+                results.results,
+                &pages,
+                &doc_id_to_slug,
+                &excluded_doc_ids,
+                &state.sphere_filter,
+                &state.base_path,
+            );
             Json(SearchResponse {
                 query,
                 results: items,
@@ -572,12 +597,34 @@ async fn handle_llms_txt(State(state): State<AppState>) -> Response {
     out.push_str("## Pages\n\n");
     let pages_meta = state.pages_meta.load();
     let nav = build_nav(&pages_meta, &state.base_path, None);
+    let show_sphere_meta = state.sphere_filter.is_non_public_portal();
     for item in nav {
-        out.push_str(&format!(
-            "- [{title}]({url})\n",
-            title = item.title,
-            url = item.url
-        ));
+        if show_sphere_meta
+            && (item.sphere != Sphere::Public || !item.required_capabilities.is_empty())
+        {
+            if item.required_capabilities.is_empty() {
+                out.push_str(&format!(
+                    "- [{title}]({url}) [sphere: {sphere}]\n",
+                    title = item.title,
+                    url = item.url,
+                    sphere = item.sphere.as_str(),
+                ));
+            } else {
+                out.push_str(&format!(
+                    "- [{title}]({url}) [sphere: {sphere}; required_capabilities: {caps}]\n",
+                    title = item.title,
+                    url = item.url,
+                    sphere = item.sphere.as_str(),
+                    caps = item.required_capabilities.join(", "),
+                ));
+            }
+        } else {
+            out.push_str(&format!(
+                "- [{title}]({url})\n",
+                title = item.title,
+                url = item.url
+            ));
+        }
     }
     (
         StatusCode::OK,
@@ -640,10 +687,12 @@ async fn handle_events(
 /// markdown file changes, then followed by a broadcast("reload") so
 /// connected browsers refresh.
 pub fn rebuild_pages(state: &AppState) -> Result<(), String> {
-    let (pages, pages_meta, doc_id_to_slug) = build_pages(&state.config_dir, &state.cfg)?;
+    let (pages, pages_meta, doc_id_to_slug, excluded_doc_ids) =
+        build_pages(&state.config_dir, &state.cfg, &state.sphere_filter)?;
     state.pages.store(Arc::new(pages));
     state.pages_meta.store(Arc::new(pages_meta));
     state.doc_id_to_slug.store(Arc::new(doc_id_to_slug));
+    state.excluded_doc_ids.store(Arc::new(excluded_doc_ids));
     Ok(())
 }
 
@@ -719,18 +768,81 @@ fn load_custom_css(config_dir: &Path, custom_css: Option<&Path>) -> String {
     std::fs::read_to_string(&path).unwrap_or_default()
 }
 
+/// Fail-closed enrichment and filtering of upstream search results against
+/// the server's active sphere boundary.
+///
+/// Any result matching an excluded document ID, declaring a disallowed/unknown
+/// `sphere` metadata value, or absent from the sphere-filtered `pages` cache
+/// is dropped so restricted snippets can never leak through `/search`.
+fn filter_search_results(
+    results: Vec<SearchResultItem>,
+    pages: &HashMap<String, Page>,
+    doc_id_to_slug: &HashMap<String, String>,
+    excluded_doc_ids: &HashSet<String>,
+    sphere_filter: &SphereFilter,
+    base_path: &str,
+) -> Vec<SearchResponseItem> {
+    results
+        .into_iter()
+        .filter_map(|r| {
+            if excluded_doc_ids.contains(&r.document_id) || excluded_doc_ids.contains(&r.id) {
+                return None;
+            }
+            if let Some(raw_sphere) = r.metadata.get("sphere") {
+                match Sphere::parse(raw_sphere) {
+                    Ok(sphere) if sphere_filter.allows(sphere) => {}
+                    _ => return None,
+                }
+            }
+            let slug = doc_id_to_slug
+                .get(&r.document_id)
+                .or_else(|| doc_id_to_slug.get(&r.id))
+                .cloned()
+                .unwrap_or_else(|| r.document_id.clone());
+            let page = pages.get(&slug)?;
+            if !sphere_filter.allows(page.meta.sphere) {
+                return None;
+            }
+            // Build URL with a Text Fragment (#:~:text=...) so chromium-based
+            // browsers and Safari scroll to and visually highlight the matching
+            // passage. Firefox ignores the fragment and lands on the page.
+            let base = page.meta.url(base_path);
+            let url = Some(match build_text_fragment(&r.content) {
+                Some(frag) => format!("{base}#:~:text={frag}"),
+                None => base,
+            });
+            let title = Some(page.meta.title.clone());
+            let snippet = r.content.chars().take(280).collect::<String>();
+            Some(SearchResponseItem {
+                document_id: r.document_id,
+                score: r.score,
+                snippet,
+                url,
+                title,
+                corpus_id: r.corpus_id,
+            })
+        })
+        .collect()
+}
+
 /// Output of [`build_pages`]: pages by slug, ordered page metadata,
-/// and a doc-id → slug map.
+/// a doc-id → slug map, and the set of doc-ids excluded by sphere policy.
 type BuiltPages = (
     HashMap<String, Page>,
     Vec<PageMeta>,
     HashMap<String, String>,
+    HashSet<String>,
 );
 
-fn build_pages(config_dir: &Path, cfg: &Config) -> Result<BuiltPages, String> {
+fn build_pages(
+    config_dir: &Path,
+    cfg: &Config,
+    sphere_filter: &SphereFilter,
+) -> Result<BuiltPages, String> {
     let mut pages: HashMap<String, Page> = HashMap::new();
     let mut metas: Vec<PageMeta> = Vec::new();
     let mut doc_id_to_slug: HashMap<String, String> = HashMap::new();
+    let mut excluded_doc_ids: HashSet<String> = HashSet::new();
     let mut seen_slugs: BTreeMap<String, String> = BTreeMap::new();
 
     for corpus in &cfg.corpora {
@@ -767,6 +879,15 @@ fn build_pages(config_dir: &Path, cfg: &Config) -> Result<BuiltPages, String> {
                 .map(|p| p.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| path.to_string_lossy().to_string());
             let doc_id = rel.clone();
+
+            if !sphere_filter.allows_frontmatter(&rendered.frontmatter) {
+                if let Some(err) = rendered.frontmatter.sphere_error.as_deref() {
+                    eprintln!("warn: excluding {doc_id} (fail-closed): {err}");
+                }
+                excluded_doc_ids.insert(doc_id);
+                continue;
+            }
+
             let slug = make_slug(&rel, corpus.url_prefix.as_deref());
             if let Some(prev) = seen_slugs.insert(slug.clone(), doc_id.clone()) {
                 eprintln!(
@@ -800,7 +921,7 @@ fn build_pages(config_dir: &Path, cfg: &Config) -> Result<BuiltPages, String> {
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.slug.cmp(&b.slug))
     });
-    Ok((pages, metas, doc_id_to_slug))
+    Ok((pages, metas, doc_id_to_slug, excluded_doc_ids))
 }
 
 fn make_slug(rel_path: &str, url_prefix: Option<&str>) -> String {
@@ -988,5 +1109,232 @@ mod tests {
         assert_eq!(percent_encode_fragment("hello world"), "hello%20world");
         assert_eq!(percent_encode_fragment("a&b#c"), "a%26b%23c");
         assert_eq!(percent_encode_fragment("safe-chars_.~"), "safe-chars_.~");
+    }
+
+    struct TempDocsDir {
+        path: PathBuf,
+    }
+
+    impl TempDocsDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "enscrive-docs-serve-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp docs dir");
+            Self { path }
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let file = self.path.join(rel);
+            if let Some(parent) = file.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            std::fs::write(file, content).expect("write fixture");
+        }
+    }
+
+    impl Drop for TempDocsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn fixture_with_all_spheres(label: &str) -> (TempDocsDir, Config) {
+        let dir = TempDocsDir::new(label);
+        dir.write(
+            "docs/legacy-untagged.md",
+            "# Legacy Guide\n\nNo sphere frontmatter defaults to public.\n",
+        );
+        dir.write(
+            "docs/public-overview.md",
+            "---\ntitle: Public Overview\nsphere: public\n---\n# Public Overview\n\n## Intro\n\nPublic content.\n",
+        );
+        dir.write(
+            "docs/internal-arch.md",
+            "---\ntitle: Internal Architecture\nsphere: internal-dev\nrequired_capabilities:\n  - docs:read\n  - dev:internal\n---\n# Internal Architecture\n\nInternal dev notes.\n",
+        );
+        dir.write(
+            "docs/enclave-ops.md",
+            "---\ntitle: Enclave Runbook\nsphere: operator-enclave\nrequired_capabilities:\n  - docs:read\n  - ops:enclave\n---\n# Enclave Runbook\n\nSensitive operator procedures.\n",
+        );
+        dir.write(
+            "docs/unknown-sphere.md",
+            "---\ntitle: Unknown Tier\nsphere: secret-tier\n---\n# Unknown Tier\n\nMust fail closed.\n",
+        );
+
+        let mut cfg = Config::default();
+        cfg.corpora.push(enscrive_docs_core::CorpusConfig {
+            name: "guides".into(),
+            voice: "guides-voice".into(),
+            path: PathBuf::from("docs"),
+            glob: "**/*.md".into(),
+            url_prefix: None,
+            embedding_model: None,
+            dimensions: None,
+            description: None,
+        });
+        (dir, cfg)
+    }
+
+    #[test]
+    fn public_build_excludes_internal_dev_and_operator_enclave_fail_closed() {
+        let (dir, cfg) = fixture_with_all_spheres("public-default");
+        let filter = resolve_sphere_filter(None, &cfg).unwrap();
+        let (pages, metas, doc_ids, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+
+        assert!(pages.contains_key("legacy-untagged"));
+        assert!(pages.contains_key("public-overview"));
+        assert!(!pages.contains_key("internal-arch"));
+        assert!(!pages.contains_key("enclave-ops"));
+        assert!(!pages.contains_key("unknown-sphere"));
+
+        assert_eq!(metas.len(), 2);
+        assert!(doc_ids.contains_key("legacy-untagged.md"));
+        assert!(doc_ids.contains_key("public-overview.md"));
+        assert!(!doc_ids.contains_key("internal-arch.md"));
+        assert!(!doc_ids.contains_key("enclave-ops.md"));
+        assert!(excluded.contains("internal-arch.md"));
+        assert!(excluded.contains("enclave-ops.md"));
+        assert!(excluded.contains("unknown-sphere.md"));
+    }
+
+    #[test]
+    fn sphere_internal_dev_includes_public_and_internal_excludes_enclave() {
+        let (dir, cfg) = fixture_with_all_spheres("internal-dev");
+        let filter = resolve_sphere_filter(Some(SphereArg::InternalDev), &cfg).unwrap();
+        let (pages, metas, _, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+
+        assert!(pages.contains_key("legacy-untagged"));
+        assert!(pages.contains_key("public-overview"));
+        assert!(pages.contains_key("internal-arch"));
+        assert!(!pages.contains_key("enclave-ops"));
+        assert!(!pages.contains_key("unknown-sphere"));
+        assert_eq!(metas.len(), 3);
+        assert!(excluded.contains("enclave-ops.md"));
+        assert!(excluded.contains("unknown-sphere.md"));
+
+        let internal_page = pages.get("internal-arch").unwrap();
+        assert_eq!(internal_page.meta.sphere, Sphere::InternalDev);
+        assert_eq!(
+            internal_page.meta.required_capabilities,
+            vec!["docs:read".to_string(), "dev:internal".to_string()]
+        );
+    }
+
+    #[test]
+    fn sphere_operator_enclave_includes_all_three_tiers_and_preserves_metadata() {
+        let (dir, cfg) = fixture_with_all_spheres("operator-enclave");
+        let filter = resolve_sphere_filter(Some(SphereArg::OperatorEnclave), &cfg).unwrap();
+        let (pages, metas, _, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+
+        assert!(pages.contains_key("legacy-untagged"));
+        assert!(pages.contains_key("public-overview"));
+        assert!(pages.contains_key("internal-arch"));
+        assert!(pages.contains_key("enclave-ops"));
+        // Even in operator-enclave, unknown spheres fail closed.
+        assert!(!pages.contains_key("unknown-sphere"));
+        assert_eq!(metas.len(), 4);
+        assert!(excluded.contains("unknown-sphere.md"));
+
+        let enclave_page = pages.get("enclave-ops").unwrap();
+        assert_eq!(enclave_page.meta.sphere, Sphere::OperatorEnclave);
+        assert_eq!(
+            enclave_page.meta.required_capabilities,
+            vec!["docs:read".to_string(), "ops:enclave".to_string()]
+        );
+
+        let nav = build_nav(&metas, "", Some("enclave-ops"));
+        let ctx = PageContext {
+            site_title: "Operator Portal".into(),
+            site_description: "Ops".into(),
+            base_path: String::new(),
+            asset_base: "/_assets".into(),
+            theme_css_path: "themes/neutral/style.css".into(),
+            theme_variables: String::new(),
+            custom_css: String::new(),
+            page_title: enclave_page.meta.title.clone(),
+            page_description: "Ops".into(),
+            page_html: enclave_page.html.clone(),
+            page_anchors_html: enscrive_docs_render::render_anchor_list(&enclave_page.meta.anchors),
+            page_sphere: enclave_page.meta.sphere,
+            page_required_capabilities: enclave_page.meta.required_capabilities.clone(),
+            portal_sphere: filter.highest_sphere().unwrap(),
+            show_sphere_metadata: filter.is_non_public_portal(),
+            nav,
+            return_link: None,
+            watch_mode: false,
+        };
+        let rendered_html = render_page(&ctx).expect("render enclave page");
+        assert!(rendered_html.contains("ed-sphere-operator-enclave"));
+        assert!(rendered_html.contains("Operator Enclave"));
+        assert!(rendered_html.contains("data-capability=\"docs:read\""));
+        assert!(rendered_html.contains("data-capability=\"ops:enclave\""));
+    }
+
+    #[test]
+    fn search_filtering_drops_excluded_and_disallowed_sphere_results() {
+        let (dir, cfg) = fixture_with_all_spheres("search-filter");
+        let filter = SphereFilter::public_only();
+        let (pages, _, doc_ids, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+
+        let mut enclave_meta = HashMap::new();
+        enclave_meta.insert("sphere".to_string(), "operator-enclave".to_string());
+
+        let upstream_hits = vec![
+            SearchResultItem {
+                id: "hit-public".into(),
+                document_id: "public-overview.md".into(),
+                corpus_id: "cps_1".into(),
+                score: 0.9,
+                content: "Public content that is safe to return in public search.".into(),
+                metadata: HashMap::new(),
+                vector: None,
+                chunk_index: Some(0),
+                below_threshold: false,
+            },
+            SearchResultItem {
+                id: "hit-internal".into(),
+                document_id: "internal-arch.md".into(),
+                corpus_id: "cps_1".into(),
+                score: 0.95,
+                content: "Internal secret architecture snippet must never leak.".into(),
+                metadata: HashMap::new(),
+                vector: None,
+                chunk_index: Some(0),
+                below_threshold: false,
+            },
+            SearchResultItem {
+                id: "hit-enclave".into(),
+                document_id: "enclave-ops.md".into(),
+                corpus_id: "cps_1".into(),
+                score: 0.99,
+                content: "Enclave secret snippet must never leak.".into(),
+                metadata: enclave_meta,
+                vector: None,
+                chunk_index: Some(0),
+                below_threshold: false,
+            },
+            SearchResultItem {
+                id: "hit-unmapped".into(),
+                document_id: "deleted-secret.md".into(),
+                corpus_id: "cps_1".into(),
+                score: 0.85,
+                content: "Unmapped document not present in allowed pages.".into(),
+                metadata: HashMap::new(),
+                vector: None,
+                chunk_index: Some(0),
+                below_threshold: false,
+            },
+        ];
+
+        let filtered =
+            filter_search_results(upstream_hits, &pages, &doc_ids, &excluded, &filter, "");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].document_id, "public-overview.md");
     }
 }

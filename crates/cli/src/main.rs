@@ -20,6 +20,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Launch Unified Enscrive Studio (defaults to --slice docs; native GUI or headless WASM URL)
+    Studio(commands::studio::StudioArgs),
+
     /// Scaffold an enscrive-docs.toml in the current directory
     Init(commands::init::InitArgs),
 
@@ -53,6 +56,7 @@ async fn main() {
     let matches = Cli::command().version(version::VERSION).get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
+        Command::Studio(args) => commands::studio::run(cli.global, args).await,
         Command::Init(args) => commands::init::run(cli.global, args).await,
         Command::Bootstrap(args) => commands::bootstrap::run(cli.global, args).await,
         Command::Ingest(args) => commands::ingest::run(cli.global, args).await,
@@ -98,5 +102,46 @@ mod tests {
         }
 
         assert!(Cli::try_parse_from(["enscrive-docs", "serve", "--sphere", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_studio_subcommand_with_docs_default_slice() {
+        use commands::studio::{DEFAULT_STUDIO_URL, StudioSlice};
+
+        let default_studio = Cli::try_parse_from(["enscrive-docs", "studio"]).unwrap();
+        match default_studio.command {
+            Command::Studio(args) => {
+                assert_eq!(args.path, None);
+                assert_eq!(args.slice, StudioSlice::Docs);
+                assert_eq!(args.lens, None);
+                assert_eq!(args.url, DEFAULT_STUDIO_URL);
+                assert!(!args.no_splash);
+            }
+            _ => panic!("expected studio command"),
+        }
+
+        let explicit = Cli::try_parse_from([
+            "enscrive-docs",
+            "studio",
+            "./docs",
+            "--slice",
+            "code",
+            "--lens",
+            "voice",
+            "--url",
+            "http://127.0.0.1:4195",
+            "--no-splash",
+        ])
+        .unwrap();
+        match explicit.command {
+            Command::Studio(args) => {
+                assert_eq!(args.path, Some(std::path::PathBuf::from("./docs")));
+                assert_eq!(args.slice, StudioSlice::Code);
+                assert_eq!(args.lens.as_deref(), Some("voice"));
+                assert_eq!(args.url, "http://127.0.0.1:4195");
+                assert!(args.no_splash);
+            }
+            _ => panic!("expected studio command"),
+        }
     }
 }

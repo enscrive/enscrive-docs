@@ -5,5 +5,6 @@ pub mod init;
 pub mod reset;
 pub mod search;
 pub mod serve;
+pub mod studio;
 pub mod voice;
 pub mod watch;

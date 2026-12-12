@@ -45,6 +45,7 @@ GET /search?q=<query>[&voice=<voice_name>][&corpus=<corpus_name>][&limit=<n>]
 
 ```json
 {
+  "mode": "upstream",
   "query": "trademark policy",
   "search_time_ms": 215,
   "total_candidates": 3,
@@ -63,33 +64,34 @@ GET /search?q=<query>[&voice=<voice_name>][&corpus=<corpus_name>][&limit=<n>]
 
 | Field | Description |
 |---|---|
+| `mode` | Search backend used: `"upstream"` (Enscrive neural/hybrid search) or `"offline_bm25"` (local pure-Rust BM25 fallback) |
 | `query` | The query string as received |
-| `search_time_ms` | Time Enscrive spent on ANN lookup |
-| `total_candidates` | Number of chunks scored before limit |
+| `search_time_ms` | Time spent executing search (upstream ANN or local BM25) |
+| `total_candidates` | Number of candidate matches scored before `limit` |
 | `results[].document_id` | Relative path of the source markdown file |
-| `results[].score` | Cosine similarity (0–1). Higher = more relevant |
-| `results[].snippet` | First 280 characters of the matching chunk |
+| `results[].score` | Relevance score (cosine similarity in `"upstream"` mode; Okapi BM25 score in `"offline_bm25"` mode). Higher = more relevant |
+| `results[].snippet` | Clean plain-text excerpt of the matching passage |
+| `results[].highlighted_snippet` | Optional (present in `"offline_bm25"` mode): HTML-escaped snippet with matched terms wrapped in `<mark>...</mark>` |
 | `results[].url` | Full URL with Text Fragment suffix (`#:~:text=...`) for scroll-to-passage |
 | `results[].title` | Page title resolved from frontmatter or H1 heading |
-| `results[].corpus_id` | Enscrive corpus ID of the matching document |
+| `results[].corpus_id` | Enscrive corpus ID (or local corpus name in zero-key `"offline_bm25"` mode) |
 
-### Error response (502)
+### Offline BM25 fallback (zero-key & upstream outage resilience)
 
-When the Enscrive upstream search fails:
+When no upstream API key is configured (`ENSCRIVE_API_KEY` / `--api-key` / `[enscrive]`), or when the upstream Enscrive API is unreachable at startup or request time, `GET /search` automatically serves results from an in-memory pure-Rust Okapi BM25 index (`k1 = 1.2`, `b = 0.75`, boosted across title, headings, and body) and labels the response `"mode": "offline_bm25"`.
 
-```json
-{
-  "error": "upstream_search_failed",
-  "detail": "<error message from Enscrive API>"
-}
-```
+Trust Sphere enforcement (`public` | `internal-dev` | `operator-enclave`) remains strictly **fail-closed** in offline BM25 mode: disallowed and malformed-frontmatter documents are excluded before indexing and re-checked at query time.
 
 ### Search path selection
 
-1. If a voice can be resolved (via `?voice=`, corpus default, or `[search] default_voice`):
-   → `POST /v1/voices/search` on `api.enscrive.io` (voice-tuned neural search)
-2. Otherwise:
-   → `POST /v1/search` (plain corpus search)
+1. If an upstream API key is configured and the tenant loaded at startup:
+   - If a voice can be resolved (via `?voice=`, corpus default, or `[search] default_voice`):
+     → `POST /v1/voices/search` on `api.enscrive.io` (voice-tuned neural search, `"mode": "upstream"`)
+   - Otherwise:
+     → `POST /v1/search` (plain corpus search, `"mode": "upstream"`)
+   - If the upstream request fails or is unreachable, `/search` automatically falls back to local BM25 (`"mode": "offline_bm25"`).
+2. If no API key is configured (or upstream was unreachable at startup):
+   → Local in-memory BM25 index (`"mode": "offline_bm25"`).
 
 Voice-tuned search applies the voice's `score_threshold`, `default_limit`, and
 `chunking_strategy` parameters to the retrieval. It is the differentiated capability.

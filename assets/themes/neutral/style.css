@@ -546,6 +546,13 @@ a:hover { text-decoration: underline; }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.ed-search-results .ed-search-snippet mark {
+  background: var(--accent-soft);
+  color: var(--fg);
+  font-weight: 600;
+  border-radius: 2px;
+  padding: 0 2px;
+}
 .ed-search-results .ed-search-score {
   font-family: var(--font-mono);
   font-size: 0.72rem;

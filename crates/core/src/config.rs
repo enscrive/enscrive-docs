@@ -234,31 +234,56 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
-    /// Resolve the API key. Order: explicit override, env var, config inline,
-    /// profile file at ~/.config/enscrive/profiles.toml.
-    pub fn resolved_api_key(&self, override_value: Option<&str>) -> Result<String> {
-        if let Some(key) = override_value {
-            return Ok(key.to_string());
+    /// Resolve the API key if any source provides one, returning `Ok(None)`
+    /// when no key is configured (used by offline-capable commands like `serve`).
+    ///
+    /// Order: explicit override, env var (`ENSCRIVE_API_KEY`), config inline,
+    /// profile file at `~/.config/enscrive/profiles.toml`.
+    pub fn resolved_api_key_optional(
+        &self,
+        override_value: Option<&str>,
+    ) -> Result<Option<String>> {
+        let env_key = std::env::var("ENSCRIVE_API_KEY").ok();
+        self.resolved_api_key_optional_with_env(override_value, env_key.as_deref())
+    }
+
+    fn resolved_api_key_optional_with_env(
+        &self,
+        override_value: Option<&str>,
+        env_value: Option<&str>,
+    ) -> Result<Option<String>> {
+        if let Some(key) = override_value.filter(|k| !k.trim().is_empty()) {
+            return Ok(Some(key.to_string()));
         }
-        if let Some(key) = std::env::var("ENSCRIVE_API_KEY")
-            .ok()
-            .filter(|key| !key.is_empty())
+        if let Some(key) = env_value.filter(|k| !k.trim().is_empty()) {
+            return Ok(Some(key.to_string()));
+        }
+        if let Some(key) = self
+            .enscrive
+            .api_key
+            .as_ref()
+            .filter(|k| !k.trim().is_empty())
         {
-            return Ok(key);
-        }
-        if let Some(key) = self.enscrive.api_key.as_ref().filter(|k| !k.is_empty()) {
-            return Ok(key.clone());
+            return Ok(Some(key.clone()));
         }
         if let Some(profile) = self.enscrive.profile.as_deref() {
             let profile_key = read_profile_api_key(profile)?;
             if let Some(key) = profile_key {
-                return Ok(key);
+                return Ok(Some(key));
             }
         }
-        Err(EnscriveError::Config(
-            "no API key found (set ENSCRIVE_API_KEY, --api-key, [enscrive] api_key, or [enscrive] profile)"
-                .to_string(),
-        ))
+        Ok(None)
+    }
+
+    /// Resolve the API key. Order: explicit override, env var, config inline,
+    /// profile file at ~/.config/enscrive/profiles.toml.
+    pub fn resolved_api_key(&self, override_value: Option<&str>) -> Result<String> {
+        self.resolved_api_key_optional(override_value)?.ok_or_else(|| {
+            EnscriveError::Config(
+                "no API key found (set ENSCRIVE_API_KEY, --api-key, [enscrive] api_key, or [enscrive] profile)"
+                    .to_string(),
+            )
+        })
     }
 
     pub fn resolved_provider_key(&self, override_value: Option<&str>) -> Option<String> {
@@ -397,5 +422,39 @@ mod tests {
         "#;
         let cfg: Config = toml::from_str(raw).unwrap();
         assert_eq!(cfg.serve.allowed_spheres, None);
+    }
+
+    #[test]
+    fn resolved_api_key_optional_returns_none_when_absent_and_respects_precedence() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.resolved_api_key_optional_with_env(None, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            cfg.resolved_api_key_optional_with_env(Some("   "), Some(""))
+                .unwrap(),
+            None
+        );
+
+        cfg.enscrive.api_key = Some("config-value".to_string());
+        assert_eq!(
+            cfg.resolved_api_key_optional_with_env(None, None)
+                .unwrap()
+                .as_deref(),
+            Some("config-value")
+        );
+        assert_eq!(
+            cfg.resolved_api_key_optional_with_env(None, Some("env-value"))
+                .unwrap()
+                .as_deref(),
+            Some("env-value")
+        );
+        assert_eq!(
+            cfg.resolved_api_key_optional_with_env(Some("cli-value"), Some("env-value"))
+                .unwrap()
+                .as_deref(),
+            Some("cli-value")
+        );
     }
 }

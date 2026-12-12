@@ -5,6 +5,7 @@
 //! docs without the CLI.
 
 pub mod assets;
+pub mod bm25;
 pub mod markdown;
 pub mod page;
 pub mod sphere;
@@ -12,6 +13,10 @@ pub mod templates;
 pub mod theme;
 
 pub use assets::{EmbeddedAssets, embedded_asset};
+pub use bm25::{
+    BM25_B, BM25_K1, BODY_BOOST, Bm25DocumentInput, Bm25Hit, Bm25Index, Bm25SearchResult,
+    HEADING_BOOST, TITLE_BOOST,
+};
 pub use markdown::{
     Frontmatter, HeadingAnchor, RenderedMarkdown, parse_frontmatter, render_markdown,
 };

@@ -17,8 +17,9 @@ use enscrive_docs_core::{
     SearchResultItem, SearchWithVoiceBody, VoiceDetail,
 };
 use enscrive_docs_render::{
-    IndexContext, Page, PageContext, PageMeta, ReturnLink, Sphere, SphereFilter, ThemeVariant,
-    embedded_asset, render_index, render_markdown, render_page, templates::build_nav,
+    Bm25DocumentInput, Bm25Index, IndexContext, Page, PageContext, PageMeta, ReturnLink, Sphere,
+    SphereFilter, ThemeVariant, embedded_asset, render_index, render_markdown, render_page,
+    templates::build_nav,
 };
 use futures::Stream;
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,7 @@ pub struct AppState {
     pub pages_meta: Arc<ArcSwap<Vec<PageMeta>>>,
     pub doc_id_to_slug: Arc<ArcSwap<HashMap<String, String>>>, // doc_id -> slug
     pub excluded_doc_ids: Arc<ArcSwap<HashSet<String>>>,
+    pub bm25_index: Arc<ArcSwap<Bm25Index>>,
     pub sphere_filter: SphereFilter,
     pub enscrive: Arc<EnscriveServer>,
     /// Broadcast channel for live-reload events. Subscribers (browsers
@@ -86,7 +88,10 @@ pub struct AppState {
 }
 
 pub struct EnscriveServer {
-    pub client: EnscriveClient,
+    /// Upstream Enscrive HTTP client. `None` when running in zero-key offline mode.
+    pub client: Option<EnscriveClient>,
+    /// Whether the upstream tenant was reachable at startup (corpora + voices resolved).
+    pub upstream_reachable: bool,
     /// corpus_name -> corpus_id
     pub corpus_ids: HashMap<String, String>,
     /// voice_name -> voice_id
@@ -128,30 +133,63 @@ pub async fn setup_state(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
     let cfg = Config::load(&config_path).map_err(|e| e.to_string())?;
-    let sphere_filter = resolve_sphere_filter(sphere_override, &cfg)?;
-
     let api_key = cfg
-        .resolved_api_key(global.api_key.as_deref())
+        .resolved_api_key_optional(global.api_key.as_deref())
         .map_err(|e| e.to_string())?;
     let endpoint = cfg.resolved_endpoint(global.endpoint.as_deref());
     let provider_key = cfg.resolved_provider_key(global.embedding_provider_key.as_deref());
-    let client = EnscriveClient::with_provider_key(endpoint.clone(), api_key, provider_key);
 
-    // Non-fatal upstream fetch: if the Enscrive endpoint is unreachable at
-    // startup we still come up — pages render from local markdown and search
-    // fails at request-time instead of crash-looping the whole process. That
-    // keeps `serve` resilient to transient upstream outages (deploys, restarts)
-    // without needing systemd retry tuning.
-    println!("loading corpora + voices from {endpoint} ...");
-    let (corpora, voices, upstream_reachable) = match try_load_tenant(&client).await {
-        Ok((c, v)) => (c, v, true),
-        Err(e) => {
-            eprintln!(
-                "warning: upstream {endpoint} unreachable at startup ({e}). \
-                 Starting in docs-only mode; search will be unavailable until \
-                 enscrive-docs is restarted with the upstream reachable."
+    setup_state_from_config(
+        config_dir,
+        cfg,
+        api_key,
+        endpoint,
+        provider_key,
+        base_path_override,
+        sphere_override,
+        watch_mode,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn setup_state_from_config(
+    config_dir: PathBuf,
+    cfg: Config,
+    api_key: Option<String>,
+    endpoint: String,
+    provider_key: Option<String>,
+    base_path_override: Option<&str>,
+    sphere_override: Option<SphereArg>,
+    watch_mode: bool,
+) -> Result<AppState, String> {
+    let sphere_filter = resolve_sphere_filter(sphere_override, &cfg)?;
+
+    let (client, corpora, voices, upstream_reachable) = match api_key {
+        Some(key) => {
+            let client = EnscriveClient::with_provider_key(endpoint.clone(), key, provider_key);
+            // Non-fatal upstream fetch: if the Enscrive endpoint is unreachable at
+            // startup we still come up — pages render from local markdown and search
+            // automatically falls back to offline BM25 instead of crash-looping.
+            println!("loading corpora + voices from {endpoint} ...");
+            match try_load_tenant(&client).await {
+                Ok((c, v)) => (Some(client), c, v, true),
+                Err(e) => {
+                    eprintln!(
+                        "warning: upstream {endpoint} unreachable at startup ({e}). \
+                         Starting in offline BM25 fallback mode; local keyword search is active \
+                         until enscrive-docs is restarted with the upstream reachable."
+                    );
+                    (Some(client), Vec::new(), Vec::new(), false)
+                }
+            }
+        }
+        None => {
+            println!(
+                "no Enscrive API key configured; starting in offline BM25 search mode \
+                 (set ENSCRIVE_API_KEY or --api-key to enable upstream neural search)"
             );
-            (Vec::new(), Vec::new(), false)
+            (None, Vec::new(), Vec::new(), false)
         }
     };
 
@@ -165,8 +203,8 @@ pub async fn setup_state(
             .map(|c| c.id.clone())
         else {
             // Missing-entity is only a hard config error when we actually
-            // reached the upstream. In docs-only fallback we skip silently —
-            // the startup warning already named the condition.
+            // reached the upstream. In offline BM25 fallback we skip silently —
+            // the startup message already named the mode.
             if upstream_reachable {
                 return Err(format!(
                     "Enscrive corpus \"{}\" not found in tenant; create it first",
@@ -220,15 +258,20 @@ pub async fn setup_state(
         "rendering markdown into in-memory cache (allowed spheres: {}) ...",
         allowed_sphere_names.join(", ")
     );
-    let (pages, pages_meta, doc_id_to_slug, excluded_doc_ids) =
+    let (pages, pages_meta, doc_id_to_slug, excluded_doc_ids, bm25_index) =
         build_pages(&config_dir, &cfg, &sphere_filter)?;
     if excluded_doc_ids.is_empty() {
-        println!("  {} page(s) ready", pages.len());
+        println!(
+            "  {} page(s) ready ({} indexed for offline BM25)",
+            pages.len(),
+            bm25_index.len()
+        );
     } else {
         println!(
-            "  {} page(s) ready ({} excluded by sphere filter)",
+            "  {} page(s) ready ({} excluded by sphere filter; {} indexed for offline BM25)",
             pages.len(),
-            excluded_doc_ids.len()
+            excluded_doc_ids.len(),
+            bm25_index.len()
         );
     }
 
@@ -255,9 +298,11 @@ pub async fn setup_state(
         pages_meta: Arc::new(ArcSwap::from_pointee(pages_meta)),
         doc_id_to_slug: Arc::new(ArcSwap::from_pointee(doc_id_to_slug)),
         excluded_doc_ids: Arc::new(ArcSwap::from_pointee(excluded_doc_ids)),
+        bm25_index: Arc::new(ArcSwap::from_pointee(bm25_index)),
         sphere_filter,
         enscrive: Arc::new(EnscriveServer {
             client,
+            upstream_reachable,
             corpus_ids,
             voice_ids,
             default_corpus_id,
@@ -457,6 +502,9 @@ async fn handle_page(
     }
 }
 
+const SEARCH_MODE_UPSTREAM: &str = "upstream";
+const SEARCH_MODE_OFFLINE_BM25: &str = "offline_bm25";
+
 #[derive(Deserialize)]
 struct SearchParams {
     q: Option<String>,
@@ -470,6 +518,8 @@ struct SearchResponseItem {
     document_id: String,
     score: f32,
     snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    highlighted_snippet: Option<String>,
     url: Option<String>,
     title: Option<String>,
     corpus_id: String,
@@ -477,6 +527,7 @@ struct SearchResponseItem {
 
 #[derive(Serialize)]
 struct SearchResponse {
+    mode: &'static str,
     query: String,
     results: Vec<SearchResponseItem>,
     search_time_ms: u64,
@@ -484,10 +535,16 @@ struct SearchResponse {
 }
 
 async fn handle_search(State(state): State<AppState>, Query(p): Query<SearchParams>) -> Response {
+    let upstream_ready = state.enscrive.client.is_some() && state.enscrive.upstream_reachable;
     let query = match p.q.as_deref().filter(|v| !v.trim().is_empty()) {
         Some(q) => q.trim().to_string(),
         None => {
             return Json(SearchResponse {
+                mode: if upstream_ready {
+                    SEARCH_MODE_UPSTREAM
+                } else {
+                    SEARCH_MODE_OFFLINE_BM25
+                },
                 query: String::new(),
                 results: vec![],
                 search_time_ms: 0,
@@ -497,95 +554,181 @@ async fn handle_search(State(state): State<AppState>, Query(p): Query<SearchPara
         }
     };
 
-    // Default to the configured corpus (the first one) when the request
-    // does not specify ?corpus=name. Without a corpus filter the
-    // upstream search RPC errors out on multi-corpus tenants.
-    let corpus_name = p.corpus.clone();
-    let corpus_id = corpus_name
-        .as_deref()
-        .and_then(|name| state.enscrive.corpus_ids.get(name).cloned())
-        .or_else(|| state.enscrive.default_corpus_id.clone());
-
-    // Resolve the voice: explicit ?voice= > corpus's configured voice >
-    // search.default_voice > none.
-    let voice_name = p
-        .voice
-        .clone()
-        .or_else(|| {
-            corpus_name
-                .as_deref()
-                .and_then(|n| state.enscrive.corpus_default_voice.get(n).cloned())
-        })
-        .or_else(|| state.enscrive.default_voice_name.clone());
-    let voice_id = voice_name
-        .as_deref()
-        .and_then(|name| state.enscrive.voice_ids.get(name).cloned());
-
     let limit = p.limit.unwrap_or(state.enscrive.default_limit);
+    let corpus_name = p
+        .corpus
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
 
-    // Use voice-tuned search when a voice is resolved; fall back to plain
-    // /v1/search otherwise. Voice-tuned search is the differentiated
-    // capability (Enscrive eval-tunable retrieval).
-    let result = if let Some(voice_id) = voice_id {
-        let body = SearchWithVoiceBody {
-            query: query.clone(),
-            voice_id,
-            corpus_id: corpus_id.clone(),
-            limit: Some(limit),
-            include_vectors: false,
-            filters: None,
-            granularity: None,
-            oversample_factor: None,
-            score_threshold: None,
-            extended_results: false,
-            score_floor: None,
-            hybrid_alpha: None,
-            resolution: None,
-        };
-        state.enscrive.client.search_with_voice(&body).await
-    } else {
-        let api_query = ApiSearchQuery {
-            query: query.clone(),
-            corpus_id,
-            filters: Some(SearchFilter::default()),
-            limit: Some(limit),
-            score_threshold: None,
-            include_vectors: false,
-            ..Default::default()
-        };
-        state.enscrive.client.search(&api_query).await
-    };
+    // When an upstream Enscrive API key is configured and the tenant loaded at
+    // startup, preserve the full upstream hybrid neural+keyword search path.
+    // If upstream is unconfigured or unreachable, seamlessly fall back to the
+    // local fail-closed BM25 index (labeled `mode: "offline_bm25"`).
+    if let Some(client) = state
+        .enscrive
+        .client
+        .as_ref()
+        .filter(|_| state.enscrive.upstream_reachable)
+    {
+        // Default to the configured corpus (the first one) when the request
+        // does not specify ?corpus=name. Without a corpus filter the
+        // upstream search RPC errors out on multi-corpus tenants.
+        let corpus_id = corpus_name
+            .as_deref()
+            .and_then(|name| state.enscrive.corpus_ids.get(name).cloned())
+            .or_else(|| state.enscrive.default_corpus_id.clone());
 
-    match result {
-        Ok(results) => {
-            let pages = state.pages.load();
-            let doc_id_to_slug = state.doc_id_to_slug.load();
-            let excluded_doc_ids = state.excluded_doc_ids.load();
-            let items = filter_search_results(
-                results.results,
-                &pages,
-                &doc_id_to_slug,
-                &excluded_doc_ids,
-                &state.sphere_filter,
-                &state.base_path,
-            );
-            Json(SearchResponse {
-                query,
-                results: items,
-                search_time_ms: results.search_time_ms,
-                total_candidates: results.total_candidates,
+        // Resolve the voice: explicit ?voice= > corpus's configured voice >
+        // search.default_voice > none.
+        let voice_name = p
+            .voice
+            .clone()
+            .or_else(|| {
+                corpus_name
+                    .as_deref()
+                    .and_then(|n| state.enscrive.corpus_default_voice.get(n).cloned())
             })
-            .into_response()
+            .or_else(|| state.enscrive.default_voice_name.clone());
+        let voice_id = voice_name
+            .as_deref()
+            .and_then(|name| state.enscrive.voice_ids.get(name).cloned());
+
+        // Use voice-tuned search when a voice is resolved; fall back to plain
+        // /v1/search otherwise. Voice-tuned search is the differentiated
+        // capability (Enscrive eval-tunable retrieval).
+        let result = if let Some(voice_id) = voice_id {
+            let body = SearchWithVoiceBody {
+                query: query.clone(),
+                voice_id,
+                corpus_id: corpus_id.clone(),
+                limit: Some(limit),
+                include_vectors: false,
+                filters: None,
+                granularity: None,
+                oversample_factor: None,
+                score_threshold: None,
+                extended_results: false,
+                score_floor: None,
+                hybrid_alpha: None,
+                resolution: None,
+            };
+            client.search_with_voice(&body).await
+        } else {
+            let api_query = ApiSearchQuery {
+                query: query.clone(),
+                corpus_id,
+                filters: Some(SearchFilter::default()),
+                limit: Some(limit),
+                score_threshold: None,
+                include_vectors: false,
+                ..Default::default()
+            };
+            client.search(&api_query).await
+        };
+
+        match result {
+            Ok(results) => {
+                let pages = state.pages.load();
+                let doc_id_to_slug = state.doc_id_to_slug.load();
+                let excluded_doc_ids = state.excluded_doc_ids.load();
+                let items = filter_search_results(
+                    results.results,
+                    &pages,
+                    &doc_id_to_slug,
+                    &excluded_doc_ids,
+                    &state.sphere_filter,
+                    &state.base_path,
+                );
+                return Json(SearchResponse {
+                    mode: SEARCH_MODE_UPSTREAM,
+                    query,
+                    results: items,
+                    search_time_ms: results.search_time_ms,
+                    total_candidates: results.total_candidates,
+                })
+                .into_response();
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "upstream search unavailable; falling back to offline BM25 search"
+                );
+            }
         }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "error": "upstream_search_failed",
-                "detail": e.to_string(),
-            })),
-        )
-            .into_response(),
     }
+
+    run_offline_bm25_search(&state, query, corpus_name.as_deref(), limit)
+}
+
+/// Serve a local BM25 search query with strict fail-closed Trust Sphere
+/// enforcement and `<mark>` snippet highlighting.
+fn run_offline_bm25_search(
+    state: &AppState,
+    query: String,
+    corpus_name: Option<&str>,
+    limit: u32,
+) -> Response {
+    let started = std::time::Instant::now();
+    let index = state.bm25_index.load();
+    let pages = state.pages.load();
+    let excluded_doc_ids = state.excluded_doc_ids.load();
+
+    let bm25_res = index.search(&query, &state.sphere_filter, corpus_name, limit as usize);
+    let items: Vec<SearchResponseItem> = bm25_res
+        .hits
+        .into_iter()
+        .filter_map(|hit| {
+            // Defense-in-depth fail-closed sphere & exclusion checks.
+            if excluded_doc_ids.contains(&hit.doc_id) {
+                return None;
+            }
+            if !state.sphere_filter.allows(hit.sphere) {
+                return None;
+            }
+            let page = pages.get(&hit.slug)?;
+            if !state.sphere_filter.allows(page.meta.sphere) {
+                return None;
+            }
+            let base = page.meta.url(&state.base_path);
+            let url = Some(match build_text_fragment(&hit.raw_passage) {
+                Some(frag) => format!("{base}#:~:text={frag}"),
+                None => base,
+            });
+            let corpus_id = state
+                .enscrive
+                .corpus_ids
+                .get(&hit.corpus_name)
+                .cloned()
+                .unwrap_or_else(|| {
+                    if hit.corpus_name.is_empty() {
+                        "local".to_string()
+                    } else {
+                        hit.corpus_name
+                    }
+                });
+            Some(SearchResponseItem {
+                document_id: hit.doc_id,
+                score: hit.score,
+                snippet: hit.snippet,
+                highlighted_snippet: Some(hit.highlighted_snippet),
+                url,
+                title: Some(page.meta.title.clone()),
+                corpus_id,
+            })
+        })
+        .collect();
+
+    let search_time_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Json(SearchResponse {
+        mode: SEARCH_MODE_OFFLINE_BM25,
+        query,
+        results: items,
+        search_time_ms,
+        total_candidates: bm25_res.total_candidates,
+    })
+    .into_response()
 }
 
 async fn handle_llms_txt(State(state): State<AppState>) -> Response {
@@ -682,17 +825,18 @@ async fn handle_events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-/// Rebuild the in-memory page cache from disk and atomically swap it
-/// into the live AppState. Called by the watch subcommand after a
-/// markdown file changes, then followed by a broadcast("reload") so
+/// Rebuild the in-memory page cache and offline BM25 index from disk and
+/// atomically swap them into the live AppState. Called by the watch subcommand
+/// after a markdown file changes, then followed by a broadcast("reload") so
 /// connected browsers refresh.
 pub fn rebuild_pages(state: &AppState) -> Result<(), String> {
-    let (pages, pages_meta, doc_id_to_slug, excluded_doc_ids) =
+    let (pages, pages_meta, doc_id_to_slug, excluded_doc_ids, bm25_index) =
         build_pages(&state.config_dir, &state.cfg, &state.sphere_filter)?;
     state.pages.store(Arc::new(pages));
     state.pages_meta.store(Arc::new(pages_meta));
     state.doc_id_to_slug.store(Arc::new(doc_id_to_slug));
     state.excluded_doc_ids.store(Arc::new(excluded_doc_ids));
+    state.bm25_index.store(Arc::new(bm25_index));
     Ok(())
 }
 
@@ -817,6 +961,7 @@ fn filter_search_results(
                 document_id: r.document_id,
                 score: r.score,
                 snippet,
+                highlighted_snippet: None,
                 url,
                 title,
                 corpus_id: r.corpus_id,
@@ -826,12 +971,14 @@ fn filter_search_results(
 }
 
 /// Output of [`build_pages`]: pages by slug, ordered page metadata,
-/// a doc-id → slug map, and the set of doc-ids excluded by sphere policy.
+/// a doc-id → slug map, the set of doc-ids excluded by sphere policy,
+/// and the sphere-scoped offline BM25 search index.
 type BuiltPages = (
     HashMap<String, Page>,
     Vec<PageMeta>,
     HashMap<String, String>,
     HashSet<String>,
+    Bm25Index,
 );
 
 fn build_pages(
@@ -844,6 +991,7 @@ fn build_pages(
     let mut doc_id_to_slug: HashMap<String, String> = HashMap::new();
     let mut excluded_doc_ids: HashSet<String> = HashSet::new();
     let mut seen_slugs: BTreeMap<String, String> = BTreeMap::new();
+    let mut bm25_inputs_by_slug: BTreeMap<String, Bm25DocumentInput> = BTreeMap::new();
 
     for corpus in &cfg.corpora {
         let root = if corpus.path.is_absolute() {
@@ -902,6 +1050,19 @@ fn build_pages(
                 rendered.anchors,
                 rendered.leading_h1,
             );
+            bm25_inputs_by_slug.insert(
+                slug.clone(),
+                Bm25DocumentInput {
+                    doc_id: doc_id.clone(),
+                    slug: slug.clone(),
+                    corpus_name: corpus.name.clone(),
+                    title: meta.title.clone(),
+                    description: meta.description.clone(),
+                    sphere: meta.sphere,
+                    sphere_error: rendered.frontmatter.sphere_error.clone(),
+                    markdown: raw.clone(),
+                },
+            );
             doc_id_to_slug.insert(doc_id.clone(), slug.clone());
             metas.push(meta.clone());
             pages.insert(
@@ -921,7 +1082,8 @@ fn build_pages(
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.slug.cmp(&b.slug))
     });
-    Ok((pages, metas, doc_id_to_slug, excluded_doc_ids))
+    let bm25_index = Bm25Index::build(bm25_inputs_by_slug.into_values(), sphere_filter);
+    Ok((pages, metas, doc_id_to_slug, excluded_doc_ids, bm25_index))
 }
 
 fn make_slug(rel_path: &str, url_prefix: Option<&str>) -> String {
@@ -1185,7 +1347,8 @@ mod tests {
     fn public_build_excludes_internal_dev_and_operator_enclave_fail_closed() {
         let (dir, cfg) = fixture_with_all_spheres("public-default");
         let filter = resolve_sphere_filter(None, &cfg).unwrap();
-        let (pages, metas, doc_ids, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+        let (pages, metas, doc_ids, excluded, bm25) =
+            build_pages(&dir.path, &cfg, &filter).unwrap();
 
         assert!(pages.contains_key("legacy-untagged"));
         assert!(pages.contains_key("public-overview"));
@@ -1194,6 +1357,7 @@ mod tests {
         assert!(!pages.contains_key("unknown-sphere"));
 
         assert_eq!(metas.len(), 2);
+        assert_eq!(bm25.len(), 2);
         assert!(doc_ids.contains_key("legacy-untagged.md"));
         assert!(doc_ids.contains_key("public-overview.md"));
         assert!(!doc_ids.contains_key("internal-arch.md"));
@@ -1207,7 +1371,7 @@ mod tests {
     fn sphere_internal_dev_includes_public_and_internal_excludes_enclave() {
         let (dir, cfg) = fixture_with_all_spheres("internal-dev");
         let filter = resolve_sphere_filter(Some(SphereArg::InternalDev), &cfg).unwrap();
-        let (pages, metas, _, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+        let (pages, metas, _, excluded, bm25) = build_pages(&dir.path, &cfg, &filter).unwrap();
 
         assert!(pages.contains_key("legacy-untagged"));
         assert!(pages.contains_key("public-overview"));
@@ -1215,6 +1379,7 @@ mod tests {
         assert!(!pages.contains_key("enclave-ops"));
         assert!(!pages.contains_key("unknown-sphere"));
         assert_eq!(metas.len(), 3);
+        assert_eq!(bm25.len(), 3);
         assert!(excluded.contains("enclave-ops.md"));
         assert!(excluded.contains("unknown-sphere.md"));
 
@@ -1230,7 +1395,7 @@ mod tests {
     fn sphere_operator_enclave_includes_all_three_tiers_and_preserves_metadata() {
         let (dir, cfg) = fixture_with_all_spheres("operator-enclave");
         let filter = resolve_sphere_filter(Some(SphereArg::OperatorEnclave), &cfg).unwrap();
-        let (pages, metas, _, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+        let (pages, metas, _, excluded, bm25) = build_pages(&dir.path, &cfg, &filter).unwrap();
 
         assert!(pages.contains_key("legacy-untagged"));
         assert!(pages.contains_key("public-overview"));
@@ -1239,6 +1404,7 @@ mod tests {
         // Even in operator-enclave, unknown spheres fail closed.
         assert!(!pages.contains_key("unknown-sphere"));
         assert_eq!(metas.len(), 4);
+        assert_eq!(bm25.len(), 4);
         assert!(excluded.contains("unknown-sphere.md"));
 
         let enclave_page = pages.get("enclave-ops").unwrap();
@@ -1280,7 +1446,7 @@ mod tests {
     fn search_filtering_drops_excluded_and_disallowed_sphere_results() {
         let (dir, cfg) = fixture_with_all_spheres("search-filter");
         let filter = SphereFilter::public_only();
-        let (pages, _, doc_ids, excluded) = build_pages(&dir.path, &cfg, &filter).unwrap();
+        let (pages, _, doc_ids, excluded, _) = build_pages(&dir.path, &cfg, &filter).unwrap();
 
         let mut enclave_meta = HashMap::new();
         enclave_meta.insert("sphere".to_string(), "operator-enclave".to_string());
@@ -1336,5 +1502,484 @@ mod tests {
             filter_search_results(upstream_hits, &pages, &doc_ids, &excluded, &filter, "");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].document_id, "public-overview.md");
+    }
+
+    async fn spawn_test_server(state: AppState) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let base_path = state.base_path.clone();
+        let app = build_router(state, &base_path);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    async fn http_get(addr: SocketAddr, path: &str) -> (u16, String) {
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut stream = std::net::TcpStream::connect(addr).expect("connect test server");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .expect("set read timeout");
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+            stream.write_all(req.as_bytes()).expect("write request");
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).expect("read response");
+            let (head, body) = raw
+                .split_once("\r\n\r\n")
+                .expect("valid HTTP response with header/body separator");
+            let status_code = head
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|code| code.parse::<u16>().ok())
+                .expect("parse HTTP status code");
+            (status_code, body.to_string())
+        })
+        .await
+        .expect("join blocking HTTP client")
+    }
+
+    async fn http_get_json(addr: SocketAddr, path: &str) -> (u16, serde_json::Value) {
+        let (status, body) = http_get(addr, path).await;
+        let json = serde_json::from_str(&body)
+            .unwrap_or_else(|e| panic!("invalid JSON from {path} (HTTP {status}): {e}\n{body}"));
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn offline_bm25_zero_key_http_search_ranks_title_over_body_and_highlights() {
+        let dir = TempDocsDir::new("offline-bm25-ranking");
+        dir.write(
+            "docs/body-hit.md",
+            "---\ntitle: Operations Handbook\nsphere: public\n---\n# Operations Handbook\n\nConfigure federation federation sync and offline indexing for local teams.\n",
+        );
+        dir.write(
+            "docs/heading-hit.md",
+            "---\ntitle: Cluster Topology\nsphere: public\n---\n# Cluster Topology\n\n## Federation Mesh\n\nOverview of node routing across regions.\n",
+        );
+        dir.write(
+            "docs/title-hit.md",
+            "---\ntitle: Federation Protocol\nsphere: public\n---\n# Federation Protocol\n\nReference guide covering cross-node federation handshakes and offline bm25 queries.\n",
+        );
+
+        let mut cfg = Config::default();
+        cfg.corpora.push(enscrive_docs_core::CorpusConfig {
+            name: "guides".into(),
+            voice: "guides-voice".into(),
+            path: PathBuf::from("docs"),
+            glob: "**/*.md".into(),
+            url_prefix: None,
+            embedding_model: None,
+            dimensions: None,
+            description: None,
+        });
+
+        let state = setup_state_from_config(
+            dir.path.clone(),
+            cfg,
+            None,
+            "https://api.enscrive.io".to_string(),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("zero-key setup_state_from_config must succeed");
+        assert!(state.enscrive.client.is_none());
+        assert!(!state.enscrive.upstream_reachable);
+
+        let (addr, server) = spawn_test_server(state).await;
+
+        let (health_status, health_body) = http_get(addr, "/healthz").await;
+        assert_eq!(health_status, 200);
+        assert_eq!(health_body, "ok");
+
+        // Empty query still labels offline_bm25 cleanly.
+        let (empty_status, empty_json) = http_get_json(addr, "/search?q=").await;
+        assert_eq!(empty_status, 200);
+        assert_eq!(empty_json["mode"], "offline_bm25");
+        assert_eq!(empty_json["results"].as_array().unwrap().len(), 0);
+
+        // Single-term ranking: title match > heading match > body match.
+        let (status, json) = http_get_json(addr, "/search?q=federation").await;
+        assert_eq!(status, 200);
+        assert_eq!(json["mode"], "offline_bm25");
+        assert_eq!(json["total_candidates"], 3);
+        let results = json["results"].as_array().unwrap();
+        let doc_ids: Vec<&str> = results
+            .iter()
+            .map(|r| r["document_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            doc_ids,
+            vec!["title-hit.md", "heading-hit.md", "body-hit.md"]
+        );
+        assert!(
+            results[0]["highlighted_snippet"]
+                .as_str()
+                .unwrap()
+                .contains("<mark>federation</mark>")
+        );
+        assert!(
+            results[0]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("/title-hit#:~:text=")
+        );
+
+        // Multi-term BM25: doc matching both "offline" and "bm25" ranks #1.
+        let (mt_status, mt_json) = http_get_json(addr, "/search?q=offline%20bm25").await;
+        assert_eq!(mt_status, 200);
+        assert_eq!(mt_json["mode"], "offline_bm25");
+        let mt_results = mt_json["results"].as_array().unwrap();
+        assert_eq!(mt_results[0]["document_id"], "title-hit.md");
+        let hl = mt_results[0]["highlighted_snippet"].as_str().unwrap();
+        assert!(hl.contains("<mark>offline</mark>") && hl.contains("<mark>bm25</mark>"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn offline_bm25_http_enforces_strict_fail_closed_trust_spheres() {
+        let dir = TempDocsDir::new("offline-bm25-spheres");
+        dir.write(
+            "docs/public-guide.md",
+            "---\ntitle: Public Guide\nsphere: public\n---\n# Public Guide\n\nShared phrase aurora and publiccanary.\n",
+        );
+        dir.write(
+            "docs/internal-notes.md",
+            "---\ntitle: Internal Notes\nsphere: internal-dev\n---\n# Internal Notes\n\nShared phrase aurora and internalonlycanary.\n",
+        );
+        dir.write(
+            "docs/enclave-vault.md",
+            "---\ntitle: Enclave Vault\nsphere: operator-enclave\n---\n# Enclave Vault\n\nShared phrase aurora and enclaveonlycanary.\n",
+        );
+        dir.write(
+            "docs/bad-sphere.md",
+            "---\ntitle: Bad Sphere\nsphere: classified-tier\n---\n# Bad Sphere\n\nShared phrase aurora and unknownonlycanary.\n",
+        );
+
+        let mut cfg = Config::default();
+        cfg.corpora.push(enscrive_docs_core::CorpusConfig {
+            name: "guides".into(),
+            voice: "guides-voice".into(),
+            path: PathBuf::from("docs"),
+            glob: "**/*.md".into(),
+            url_prefix: None,
+            embedding_model: None,
+            dimensions: None,
+            description: None,
+        });
+
+        // 1. Default fail-closed public server: private/enclave/unknown docs NEVER leak.
+        let public_state = setup_state_from_config(
+            dir.path.clone(),
+            cfg.clone(),
+            None,
+            "https://api.enscrive.io".to_string(),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let (pub_addr, pub_server) = spawn_test_server(public_state).await;
+
+        let (st, shared) = http_get_json(pub_addr, "/search?q=aurora").await;
+        assert_eq!(st, 200);
+        assert_eq!(shared["mode"], "offline_bm25");
+        assert_eq!(shared["results"].as_array().unwrap().len(), 1);
+        assert_eq!(shared["results"][0]["document_id"], "public-guide.md");
+
+        for secret_query in [
+            "internalonlycanary",
+            "enclaveonlycanary",
+            "unknownonlycanary",
+        ] {
+            let (code, body) = http_get_json(pub_addr, &format!("/search?q={secret_query}")).await;
+            assert_eq!(code, 200);
+            assert_eq!(body["mode"], "offline_bm25");
+            assert!(
+                body["results"].as_array().unwrap().is_empty(),
+                "public offline BM25 leaked {secret_query}: {body}"
+            );
+        }
+        pub_server.abort();
+
+        // 2. internal-dev portal: sees public + internal-dev, NEVER operator-enclave or unknown.
+        let internal_state = setup_state_from_config(
+            dir.path.clone(),
+            cfg.clone(),
+            None,
+            "https://api.enscrive.io".to_string(),
+            None,
+            None,
+            Some(SphereArg::InternalDev),
+            false,
+        )
+        .await
+        .unwrap();
+        let (int_addr, int_server) = spawn_test_server(internal_state).await;
+
+        let (_, int_hit) = http_get_json(int_addr, "/search?q=internalonlycanary").await;
+        assert_eq!(int_hit["results"].as_array().unwrap().len(), 1);
+        assert_eq!(int_hit["results"][0]["document_id"], "internal-notes.md");
+
+        let (_, enc_blocked) = http_get_json(int_addr, "/search?q=enclaveonlycanary").await;
+        assert!(enc_blocked["results"].as_array().unwrap().is_empty());
+
+        let (_, unk_blocked) = http_get_json(int_addr, "/search?q=unknownonlycanary").await;
+        assert!(unk_blocked["results"].as_array().unwrap().is_empty());
+        int_server.abort();
+
+        // 3. operator-enclave portal: sees all three valid tiers, unknown still fails closed.
+        let enclave_state = setup_state_from_config(
+            dir.path.clone(),
+            cfg,
+            None,
+            "https://api.enscrive.io".to_string(),
+            None,
+            None,
+            Some(SphereArg::OperatorEnclave),
+            false,
+        )
+        .await
+        .unwrap();
+        let (enc_addr, enc_server) = spawn_test_server(enclave_state).await;
+
+        let (_, enc_hit) = http_get_json(enc_addr, "/search?q=enclaveonlycanary").await;
+        assert_eq!(enc_hit["results"].as_array().unwrap().len(), 1);
+        assert_eq!(enc_hit["results"][0]["document_id"], "enclave-vault.md");
+
+        let (_, unk_still_blocked) = http_get_json(enc_addr, "/search?q=unknownonlycanary").await;
+        assert!(unk_still_blocked["results"].as_array().unwrap().is_empty());
+        enc_server.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_search_stays_intact_and_falls_back_to_offline_bm25_when_unreachable() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (dir, mut cfg) = fixture_with_all_spheres("upstream-and-fallback");
+        cfg.voices.push(enscrive_docs_core::VoiceConfig {
+            name: "guides-voice".into(),
+            chunking_strategy: "baseline".into(),
+            parameters: HashMap::new(),
+            template_id: None,
+            score_threshold: None,
+            default_limit: None,
+            description: None,
+        });
+
+        let fail_upstream = Arc::new(AtomicBool::new(false));
+        let fail_flag = fail_upstream.clone();
+
+        let mock_upstream = Router::new()
+            .route(
+                "/v1/corpora",
+                get(|| async {
+                    Json(serde_json::json!([
+                        { "id": "cps_live", "name": "guides" }
+                    ]))
+                }),
+            )
+            .route(
+                "/v1/voices",
+                get(|| async {
+                    Json(serde_json::json!([
+                        {
+                            "id": "vc_live",
+                            "name": "guides-voice",
+                            "config": { "chunking_strategy": "baseline" }
+                        }
+                    ]))
+                }),
+            )
+            .route(
+                "/v1/voices/search",
+                post(move || {
+                    let fail = fail_flag.load(Ordering::SeqCst);
+                    async move {
+                        if fail {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(serde_json::json!({ "error": "upstream down" })),
+                            )
+                                .into_response();
+                        }
+                        Json(serde_json::json!({
+                            "results": [
+                                {
+                                    "id": "hit-1",
+                                    "document_id": "public-overview.md",
+                                    "corpus_id": "cps_live",
+                                    "score": 0.91,
+                                    "content": "Upstream neural result for public overview."
+                                },
+                                {
+                                    "id": "hit-leak",
+                                    "document_id": "enclave-ops.md",
+                                    "corpus_id": "cps_live",
+                                    "score": 0.99,
+                                    "content": "Sensitive operator procedures.",
+                                    "metadata": { "sphere": "operator-enclave" }
+                                }
+                            ],
+                            "search_time_ms": 12,
+                            "total_candidates": 2
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock upstream");
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_handle = tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_upstream).await;
+        });
+
+        let state = setup_state_from_config(
+            dir.path.clone(),
+            cfg,
+            Some("local-mock-token".to_string()),
+            format!("http://{upstream_addr}"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("setup with reachable mock upstream");
+        assert!(state.enscrive.client.is_some());
+        assert!(state.enscrive.upstream_reachable);
+
+        let (addr, server) = spawn_test_server(state).await;
+
+        // 1. Upstream healthy -> mode == "upstream", neural results returned, enclave still filtered.
+        let (st1, res1) = http_get_json(addr, "/search?q=overview").await;
+        assert_eq!(st1, 200);
+        assert_eq!(res1["mode"], "upstream");
+        let items1 = res1["results"].as_array().unwrap();
+        assert_eq!(items1.len(), 1);
+        assert_eq!(items1[0]["document_id"], "public-overview.md");
+        assert_eq!(items1[0]["corpus_id"], "cps_live");
+        assert!(items1[0].get("highlighted_snippet").is_none());
+
+        // 2. Upstream becomes unavailable -> automatic fallback to offline_bm25 (still fail-closed!).
+        fail_upstream.store(true, Ordering::SeqCst);
+        let (st2, res2) = http_get_json(addr, "/search?q=overview").await;
+        assert_eq!(st2, 200);
+        assert_eq!(res2["mode"], "offline_bm25");
+        let items2 = res2["results"].as_array().unwrap();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0]["document_id"], "public-overview.md");
+        assert!(
+            items2[0]["highlighted_snippet"]
+                .as_str()
+                .unwrap()
+                .contains("<mark>Overview</mark>")
+        );
+
+        let (st3, enclave_probe) = http_get_json(addr, "/search?q=procedures").await;
+        assert_eq!(st3, 200);
+        assert_eq!(enclave_probe["mode"], "offline_bm25");
+        assert!(enclave_probe["results"].as_array().unwrap().is_empty());
+
+        server.abort();
+        upstream_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_unreachable_at_startup_activates_offline_bm25_fallback() {
+        let (dir, cfg) = fixture_with_all_spheres("unreachable-startup");
+        // Reserve an ephemeral port and immediately drop it so connections fail immediately.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let state = setup_state_from_config(
+            dir.path.clone(),
+            cfg,
+            Some("local-mock-token".to_string()),
+            format!("http://127.0.0.1:{closed_port}"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("startup must stay resilient when upstream is unreachable");
+        assert!(!state.enscrive.upstream_reachable);
+
+        let (addr, server) = spawn_test_server(state).await;
+        let (st, json) = http_get_json(addr, "/search?q=public").await;
+        assert_eq!(st, 200);
+        assert_eq!(json["mode"], "offline_bm25");
+        assert!(!json["results"].as_array().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rebuild_pages_refreshes_offline_bm25_index_preserving_sphere_policy() {
+        let (dir, cfg) = fixture_with_all_spheres("watch-rebuild-bm25");
+        let state = setup_state_from_config(
+            dir.path.clone(),
+            cfg,
+            None,
+            "https://api.enscrive.io".to_string(),
+            None,
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            state
+                .bm25_index
+                .load()
+                .search("freshlyaddedpublic", &state.sphere_filter, None, 10)
+                .hits
+                .is_empty()
+        );
+
+        dir.write(
+            "docs/new-public.md",
+            "---\ntitle: Fresh Public Page\nsphere: public\n---\n# Fresh Public Page\n\nContains freshlyaddedpublic keyword.\n",
+        );
+        dir.write(
+            "docs/new-enclave.md",
+            "---\ntitle: Fresh Enclave Page\nsphere: operator-enclave\n---\n# Fresh Enclave Page\n\nContains freshlyaddedenclave keyword.\n",
+        );
+
+        rebuild_pages(&state).expect("rebuild_pages succeeds");
+
+        let pub_hits =
+            state
+                .bm25_index
+                .load()
+                .search("freshlyaddedpublic", &state.sphere_filter, None, 10);
+        assert_eq!(pub_hits.hits.len(), 1);
+        assert_eq!(pub_hits.hits[0].doc_id, "new-public.md");
+
+        let enc_hits =
+            state
+                .bm25_index
+                .load()
+                .search("freshlyaddedenclave", &state.sphere_filter, None, 10);
+        assert!(enc_hits.hits.is_empty());
     }
 }

@@ -42,8 +42,54 @@
     const overlay = document.getElementById("ed-search-overlay");
     const input = document.getElementById("ed-search-input");
     const results = document.getElementById("ed-search-results");
+    const hint = overlay ? overlay.querySelector(".ed-search-hint") : null;
     const triggers = document.querySelectorAll("[data-search-trigger]");
     if (!overlay || !input || !results) return;
+
+    function unescapeHtml(str) {
+      return str.replace(/&(amp|lt|gt|quot|#39);/g, function (_, name) {
+        switch (name) {
+          case "amp": return "&";
+          case "lt": return "<";
+          case "gt": return ">";
+          case "quot": return "\"";
+          case "#39": return "'";
+          default: return "&" + name + ";";
+        }
+      });
+    }
+
+    function buildSnippetNode(item) {
+      const node = el("div", { class: "ed-search-snippet" }, []);
+      if (typeof item.highlighted_snippet === "string" && item.highlighted_snippet.length > 0) {
+        const parts = item.highlighted_snippet.split(/(<mark>[\s\S]*?<\/mark>)/g);
+        parts.forEach((part) => {
+          if (!part) return;
+          if (part.startsWith("<mark>") && part.endsWith("</mark>")) {
+            const inner = unescapeHtml(part.slice(6, -7));
+            node.appendChild(el("mark", null, [inner]));
+          } else {
+            node.appendChild(document.createTextNode(unescapeHtml(part)));
+          }
+        });
+        return node;
+      }
+      const snippet = (item.snippet || item.content || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 240);
+      node.appendChild(document.createTextNode(snippet));
+      return node;
+    }
+
+    function updateHint(mode) {
+      if (!hint) return;
+      if (mode === "offline_bm25") {
+        hint.textContent = "Offline BM25 search · configure ENSCRIVE_API_KEY for neural search";
+      } else {
+        hint.textContent = "Powered by Enscrive · neural search";
+      }
+    }
 
     let activeIndex = -1;
     let lastQuery = "";
@@ -86,17 +132,13 @@
       items.forEach((item) => {
         const url = item.url || "#";
         const title = item.title || item.document_id || "(untitled)";
-        const snippet = (item.snippet || item.content || "")
-          .replace(/\s+/g, " ")
-          .trim()
-          .slice(0, 240);
         const score = typeof item.score === "number" ? item.score.toFixed(2) : "";
         results.appendChild(
           el("li", { "data-result": "1" }, [
             el("a", { href: url }, [
               el("span", { class: "ed-search-score" }, [score]),
               el("div", { class: "ed-search-title" }, [title]),
-              el("div", { class: "ed-search-snippet" }, [snippet]),
+              buildSnippetNode(item),
             ]),
           ]),
         );
@@ -132,6 +174,9 @@
             : "HTTP " + res.status;
           renderState("Search failed: " + detail);
           return;
+        }
+        if (data && data.mode) {
+          updateHint(data.mode);
         }
         renderResults(data.results || []);
       } catch (e) {

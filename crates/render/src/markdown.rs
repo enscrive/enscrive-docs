@@ -61,7 +61,7 @@ pub fn parse_frontmatter(raw: &str) -> Frontmatter {
 /// Split YAML frontmatter from body content, parsing each frontmatter field
 /// individually so an invalid non-security field (such as `order`) can never
 /// wipe out `sphere` or `required_capabilities` and fail open to `public`.
-fn split_frontmatter(raw: &str) -> (Frontmatter, String) {
+pub(crate) fn split_frontmatter(raw: &str) -> (Frontmatter, String) {
     let matter = Matter::<YAML>::new();
     let parsed = matter.parse(raw);
     let body = parsed.content;
